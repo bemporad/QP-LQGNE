@@ -162,40 +162,25 @@ def qp_gnep(
     beq1 = np.concatenate((_beq, -f))
 
     if reduced:
-        if 0:
-            # Eliminate x (and nu) via stationarity + equality constraints:
-            #   x = x0 - P A^T lambda   (eq:elim_x)
-            G = np.linalg.inv(F)
-            if nAeq == 0:
-                P = G
-                x0 = -G @ f
-            else:
-                M = _Aeq @ G @ _Aeq.T      # q x q, invertible by assumption
-                M_inv = np.linalg.inv(M)
-                FiEt = G @ _Aeq.T             # nvar x q
-                FM = FiEt @ M_inv
-                P = G - FM @ _Aeq @ G
-                x0 = -P @ f + FM @ _beq
+        # Compute P and x0 via LU decompositions (Algorithm 1).
+        # P = F^{-1} - F^{-1}E^T M^{-1} E F^{-1},  E = _Aeq,  M = E F^{-1} E^T
+        lu_F, piv_F = lu_factor(F)
+        U_diag = np.diag(lu_F[:nvar, :nvar])
+        is_singular = np.any(U_diag == 0)
+        if is_singular:
+            raise ValueError("F is singular; cannot use reduced formulation.")
+        if nAeq == 0:
+            P = lu_solve((lu_F, piv_F), np.eye(nvar))
+            x0 = lu_solve((lu_F, piv_F), -f)
         else:
-            # Compute P and x0 via LU decompositions (Algorithm 1).
-            # P = F^{-1} - F^{-1}E^T M^{-1} E F^{-1},  E = _Aeq,  M = E F^{-1} E^T
-            lu_F, piv_F = lu_factor(F)
-            U_diag = np.diag(lu_F[:nvar, :nvar])
-            is_singular = np.any(U_diag == 0)
-            if is_singular:
-                raise ValueError("F is singular; cannot use reduced formulation.")
-            if nAeq == 0:
-                P = lu_solve((lu_F, piv_F), np.eye(nvar))
-                x0 = lu_solve((lu_F, piv_F), -f)
-            else:
-                Y = lu_solve((lu_F, piv_F), _Aeq.T)          # F^{-1} E^T,  n x q
-                M_eq = _Aeq @ Y                               # E F^{-1} E^T,  q x q
-                lu_M, piv_M = lu_factor(M_eq)
-                Z = lu_solve((lu_F, piv_F), _Aeq.T, trans=1).T  # E F^{-1},  q x n
-                C = lu_solve((lu_M, piv_M), Z)                # M^{-1} E F^{-1},  q x n
-                Q_mat = np.eye(nvar) - _Aeq.T @ C            # I - E^T M^{-1} E F^{-1},  n x n
-                P = lu_solve((lu_F, piv_F), Q_mat)            # F^{-1} Q,  n x n
-                x0 = -P @ f + Y @ lu_solve((lu_M, piv_M), _beq)
+            Y = lu_solve((lu_F, piv_F), _Aeq.T)          # F^{-1} E^T,  n x q
+            M_eq = _Aeq @ Y                               # E F^{-1} E^T,  q x q
+            lu_M, piv_M = lu_factor(M_eq)
+            Z = lu_solve((lu_F, piv_F), _Aeq.T, trans=1).T  # E F^{-1},  q x n
+            C = lu_solve((lu_M, piv_M), Z)                # M^{-1} E F^{-1},  q x n
+            Q_mat = np.eye(nvar) - _Aeq.T @ C            # I - E^T M^{-1} E F^{-1},  n x n
+            P = lu_solve((lu_F, piv_F), Q_mat)            # F^{-1} Q,  n x n
+            x0 = -P @ f + Y @ lu_solve((lu_M, piv_M), _beq)
 
         if nAA == 0:
             t_start = time.perf_counter()
