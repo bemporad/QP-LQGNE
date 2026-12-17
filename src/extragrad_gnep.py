@@ -18,8 +18,6 @@ Algorithm (Korpelevich 1976):
 Step-size condition for convergence: alpha < 1 / spectral_norm(G).
 DAQP is used for each projection, with active-set warm-starting between steps.
 
-[1] A. Bemporad, T. Tatarenko, "Solving Monotone Linear-Quadratic Generalized Nash Equilibrium Problems via Quadratic Programming," 2026.
-
 (C) 2026 A. Bemporad
 """
 

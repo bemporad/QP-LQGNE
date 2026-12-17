@@ -1,10 +1,13 @@
 """
-Numba-accelerated Outer-Approximated Extra-Gradient algorithm for the variational GNE
-of LQ games. Same API as extragrad_gnep_outer.py; the iteration loop is JIT-compiled.
+Extragradient method on the augmented game (EG-aug) for the variational GNE of LQ games.
+
+The shared constraints are handled by an additional dual player [Tatarenko, Kamgarpour,
+2019]: Korpelevich's extragradient method is applied to the monotone primal-dual operator
+    (x, lam, nu) -> (F x + f + A' lam + Aeq' nu, b - A x, beq - Aeq x)
+with projections onto {lb <= x <= ub} x R^m_+ x R^q, so no projection onto the shared
+constraint set X is needed. The iteration loop is JIT-compiled with Numba.
 
 The first call triggers compilation (a few seconds); subsequent calls are fast.
-
-[1] A. Bemporad, T. Tatarenko, "Solving Monotone Linear-Quadratic Generalized Nash Equilibrium Problems via Quadratic Programming," 2026.
 
 (C) 2026 A. Bemporad
 """
@@ -16,92 +19,118 @@ import numba
 
 
 @numba.njit(cache=True, fastmath=True)
+def _clip_box(x, lb, ub, has_lb, has_ub):
+    """In-place clipping of x to [lb, ub]."""
+    if has_lb:
+        for j in range(x.shape[0]):
+            if x[j] < lb[j]:
+                x[j] = lb[j]
+    if has_ub:
+        for j in range(x.shape[0]):
+            if x[j] > ub[j]:
+                x[j] = ub[j]
+
+
+@numba.njit(cache=True, fastmath=True)
+def _lagr_grad(G_mat, r_vec, A, Aeq, has_A, has_Aeq, x, lam, nu):
+    """grad_x L(x, lam, nu) = G x + r + A^T lam + Aeq^T nu."""
+    g = G_mat @ x + r_vec
+    if has_A:
+        g = g + A.T @ lam
+    if has_Aeq:
+        g = g + Aeq.T @ nu
+    return g
+
+
+@numba.njit(cache=True, fastmath=True)
 def _eg_loop(G_mat, r_vec, A, b, Aeq, beq, lb, ub,
              has_A, has_Aeq, has_lb, has_ub,
-             xk, lamk, nuk, alpha, tol, feas_tol, maxiter):
-    """JIT-compiled extragradient iteration kernel."""
+             xk, lamk, nuk, alpha, tol, feas_tol, stat_tol, maxiter):
+    """JIT-compiled Korpelevich extragradient kernel on the augmented game.
+
+    Each step evaluates the primal-dual operator at a single point (z^k for the
+    half step, zbar^k for the full step) and projects onto B x R^m_+ x R^q.
+    Stops when the complementarity gap, the primal infeasibility, and the
+    projected stationarity residual ||x - P_box(x - grad_x L)||_inf at z^{k+1}
+    are all below tolerance.
+    """
     nvar = xk.shape[0]
     m    = A.shape[0]
     q_eq = Aeq.shape[0]
     status = 1   # 0 = converged, 1 = max_iterations_reached
     gap = 0.0
     feas_viol = 0.0
+    stat = 0.0
     k = -1
 
+    # Operator components at z^0 (recomputed at the end of each iteration and
+    # reused in the next half step)
+    grad = _lagr_grad(G_mat, r_vec, A, Aeq, has_A, has_Aeq, xk, lamk, nuk)
+    if has_A:
+        viol = A @ xk - b
+    else:
+        viol = np.zeros(0)
+    if has_Aeq:
+        viol_eq = Aeq @ xk - beq
+    else:
+        viol_eq = np.zeros(0)
+
     for k in range(maxiter):
-        # --- half step ---
-        # grad = G_mat @ xk + r_vec [+ A^T lamk + Aeq^T nuk]
-        grad = G_mat @ xk + r_vec
-        if has_A:
-            grad = grad + A.T @ lamk
-        if has_Aeq:
-            grad = grad + Aeq.T @ nuk
-
+        # --- half step: evaluate the operator at z^k ---
         xbar = xk - alpha * grad
-        if has_lb:
-            for j in range(nvar):
-                if xbar[j] < lb[j]:
-                    xbar[j] = lb[j]
-        if has_ub:
-            for j in range(nvar):
-                if xbar[j] > ub[j]:
-                    xbar[j] = ub[j]
+        _clip_box(xbar, lb, ub, has_lb, has_ub)
 
-        # lambar = max(lamk + alpha*(A xbar - b), 0)
         if has_A:
-            tmp = A @ xbar - b
+            lambar = np.empty(m)
             for l in range(m):
-                v = lamk[l] + alpha * tmp[l]
-                tmp[l] = v if v > 0.0 else 0.0
-            lambar = tmp
+                v = lamk[l] + alpha * viol[l]
+                lambar[l] = v if v > 0.0 else 0.0
         else:
             lambar = lamk
 
-        # nubar = nuk + alpha*(Aeq xbar - beq)
         if has_Aeq:
-            nubar = nuk + alpha * (Aeq @ xbar - beq)
+            nubar = nuk + alpha * viol_eq
         else:
             nubar = nuk
 
-        # --- full step ---
-        # gradbar = G_mat @ xbar + r_vec [+ A^T lambar + Aeq^T nubar]
-        gradbar = G_mat @ xbar + r_vec
-        if has_A:
-            gradbar = gradbar + A.T @ lambar
-        if has_Aeq:
-            gradbar = gradbar + Aeq.T @ nubar
-
+        # --- full step: evaluate the operator at zbar^k, step from z^k ---
+        gradbar = _lagr_grad(G_mat, r_vec, A, Aeq, has_A, has_Aeq, xbar, lambar, nubar)
         xk1 = xk - alpha * gradbar
-        if has_lb:
-            for j in range(nvar):
-                if xk1[j] < lb[j]:
-                    xk1[j] = lb[j]
-        if has_ub:
-            for j in range(nvar):
-                if xk1[j] > ub[j]:
-                    xk1[j] = ub[j]
+        _clip_box(xk1, lb, ub, has_lb, has_ub)
 
-        # lamk <- max(lamk + alpha*(A xk1 - b), 0);  gap = |lamk^T (b - A xk1)|
-        feas_viol = 0.0
         if has_A:
-            viol = A @ xk1 - b
-            gap = 0.0
+            tmp = A @ xbar - b
+            lamk1 = np.empty(m)
             for l in range(m):
-                v = lamk[l] + alpha * viol[l]
-                if v < 0.0:
-                    v = 0.0
-                gap -= v * viol[l]
-                lamk[l] = v
+                v = lamk[l] + alpha * tmp[l]
+                lamk1[l] = v if v > 0.0 else 0.0
+        else:
+            lamk1 = lamk
+
+        if has_Aeq:
+            nuk1 = nuk + alpha * (Aeq @ xbar - beq)
+        else:
+            nuk1 = nuk
+
+        xk = xk1
+        lamk = lamk1
+        nuk = nuk1
+
+        # --- optimality measures at z^{k+1} ---
+        grad = _lagr_grad(G_mat, r_vec, A, Aeq, has_A, has_Aeq, xk, lamk, nuk)
+
+        feas_viol = 0.0
+        gap = 0.0
+        if has_A:
+            viol = A @ xk - b
+            for l in range(m):
+                gap -= lamk[l] * viol[l]
                 if viol[l] > feas_viol:
                     feas_viol = viol[l]
             if gap < 0.0:
                 gap = -gap
-        else:
-            gap = 0.0
-
         if has_Aeq:
-            viol_eq = Aeq @ xk1 - beq
-            nuk = nuk + alpha * viol_eq
+            viol_eq = Aeq @ xk - beq
             for ll in range(q_eq):
                 v = viol_eq[ll]
                 if v < 0.0:
@@ -109,24 +138,34 @@ def _eg_loop(G_mat, r_vec, A, b, Aeq, beq, lb, ub,
                 if v > feas_viol:
                     feas_viol = v
 
-        xk = xk1
+        # projected stationarity residual (accounts for active box bounds)
+        pg = xk - grad
+        _clip_box(pg, lb, ub, has_lb, has_ub)
+        stat = 0.0
+        for j in range(nvar):
+            v = xk[j] - pg[j]
+            if v < 0.0:
+                v = -v
+            if v > stat:
+                stat = v
 
-        if gap <= tol and feas_viol <= feas_tol:
+        if gap <= tol and feas_viol <= feas_tol and stat <= stat_tol:
             status = 0
             break
 
-    return xk, lamk, nuk, k + 1, gap, feas_viol, status
+    return xk, lamk, nuk, k + 1, gap, feas_viol, stat, status
 
 
 def extragradient_gnep(
     dim, Q, c, A=None, b=None, lb=None, ub=None, Aeq=None, beq=None,
-    tol=1e-8, feas_tol=1e-8, maxiter=1000, alpha=None, x0=None, verbose=False
+    tol=1e-8, feas_tol=1e-8, maxiter=1000, alpha=None, x0=None, verbose=False,
+    stat_tol=None
 ):
     """
-    Numba-accelerated Outer-Approximated Extra-Gradient algorithm for variational GNE.
+    Extragradient method on the augmented game (EG-aug) for the variational GNE.
 
-    Identical API to extragrad_gnep_outer.extragradient_gnep. The first call triggers
-    JIT compilation; all subsequent calls execute the compiled kernel directly.
+    Same API as extragrad_gnep.extragradient_gnep. The first call triggers JIT
+    compilation; all subsequent calls execute the compiled kernel directly.
 
     Parameters
     ----------
@@ -152,6 +191,9 @@ def extragradient_gnep(
         GAP = lam^T (b - A x) <= tol is a requirement for convergence. Note that GAP can be negative at infeasible points, so the criterion must be combined with a feasibility check (see feas_tol).
     feas_tol : float
         Use ||max(A x - b, 0)||_inf <= feas_tol and ||Aeq x - beq||_inf <= feas_tol as requirements for convergence.
+    stat_tol : float, optional
+        Use ||x - P_box(x - (F(x) + A^T lam + Aeq^T nu))||_inf <= stat_tol as a requirement for
+        convergence (projected stationarity of the Lagrangian). Default: feas_tol.
     maxiter : int
         Maximum iterations.
     alpha : float, optional
@@ -170,7 +212,8 @@ def extragradient_gnep(
         elapsed_time : float   -- wall-clock seconds (excludes first-call JIT overhead)
         status_str   : str     -- 'converged' or 'max_iterations_reached'
         num_iters    : int     -- iterations performed
-        info         : dict    -- {'converged': bool, 'final_gap': float, 'final_feas_viol': float}
+        info         : dict    -- {'converged': bool, 'final_gap': float, 'final_feas_viol': float,
+                                   'final_stat': float}
     """
     nvar = sum(dim)
 
@@ -214,7 +257,7 @@ def extragradient_gnep(
         alpha = 1.0 / max(L, 1e-12) - 1e-6
 
         if verbose:
-            print(f"Outer extragradient GNE (numba): L={L:.4e}, alpha={alpha:.4e}")
+            print(f"EG-aug (numba): L={L:.4e}, alpha={alpha:.4e}")
 
     xk = np.ascontiguousarray(x0, dtype=np.float64).copy() if x0 is not None else np.zeros(nvar, dtype=np.float64)
     if has_lb:
@@ -226,10 +269,13 @@ def extragradient_gnep(
 
     t_start = time.perf_counter()
 
-    xk, lamk, nuk, num_iters, gap, feas_viol, status = _eg_loop(
+    if stat_tol is None:
+        stat_tol = feas_tol
+
+    xk, lamk, nuk, num_iters, gap, feas_viol, stat, status = _eg_loop(
         G_mat, r_vec, _A, _b, _Aeq, _beq, _lb, _ub,
         has_A, has_Aeq, has_lb, has_ub,
-        xk, lamk, nuk, float(alpha), float(tol), float(feas_tol), int(maxiter)
+        xk, lamk, nuk, float(alpha), float(tol), float(feas_tol), float(stat_tol), int(maxiter)
     )
 
     elapsed = time.perf_counter() - t_start
@@ -237,7 +283,7 @@ def extragradient_gnep(
     status_str = "converged" if converged else "max_iterations_reached"
 
     if verbose:
-        print(f"  {num_iters} iters, gap={gap:.3e}, feas_viol={feas_viol:.3e}, {status_str}, {elapsed * 1e3:.2f} ms")
+        print(f"  {num_iters} iters, gap={gap:.3e}, feas_viol={feas_viol:.3e}, stat={stat:.3e}, {status_str}, {elapsed * 1e3:.2f} ms")
 
     return SimpleNamespace(
         x=xk,
@@ -246,5 +292,6 @@ def extragradient_gnep(
         elapsed_time=elapsed,
         status_str=status_str,
         num_iters=num_iters,
-        info={"converged": converged, "final_gap": float(gap), "final_feas_viol": float(feas_viol)}
+        info={"converged": converged, "final_gap": float(gap), "final_feas_viol": float(feas_viol),
+              "final_stat": float(stat)}
     )

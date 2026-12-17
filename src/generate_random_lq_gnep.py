@@ -1,6 +1,9 @@
-""" Generate a random linear-quadratic generalized Nash equilibrium problem (LQ-GNEP).
+"""
+Generate a random merely-monotone linear-quadratic generalized Nash equilibrium problem
+(LQ-GNEP) with a known v-GNE, as described in Section VI-A of
 
-[1] A. Bemporad, T. Tatarenko, "Solving Monotone Linear-Quadratic Generalized Nash Equilibrium Problems via Quadratic Programming," 2026.
+A. Bemporad, T. Tatarenko, "On Solving Monotone Linear-Quadratic Generalized Nash
+Equilibrium Problems via Quadratic Programming," 2026.
 
 (C) 2026 A. Bemporad
 """
@@ -8,18 +11,18 @@
 import numpy as np
 
 def generate_lq_gnep(
-    N: int,
-    n: int,
-    m: int,
-    m_act: int,
-    q: int = 0,
-    seed: int | None = None,
-    monotone_eps: float = 0., # merely monotone GNE
-    inactive_slack_min: float = 0.5,
-    inactive_slack_max: float = 1.5,
-    lambda_min: float = 0.5,
-    lambda_max: float = 1.5,
-    mu_scale: float = 1.0,
+    N,
+    n,
+    m,
+    m_act,
+    q=0,
+    seed=None,
+    monotone_eps=0., # merely monotone GNE
+    inactive_slack_min=0.5,
+    inactive_slack_max=1.5,
+    lambda_min=0.5,
+    lambda_max=1.5,
+    mu_scale=1.0,
 ):
     """
     Generate a linear-quadratic generalized Nash equilibrium problem.
@@ -198,11 +201,12 @@ def generate_lq_gnep(
     # ------------------------------------------------------------
     c = -G @ x_star - A.T @ lambda_star - E.T @ mu_star
 
-    # Split c into agent-wise linear terms c_i.
+    # Split c into agent-wise linear terms c_i. The entries outside block i do not enter the
+    # pseudogradient (only c_i[si:ei] does), so they do not affect the v-GNEs or any solver.
     c_agents = []
     for i in range(N):
         si, ei = i * n, (i + 1) * n
-        ci = np.random.standard_normal(nvar)
+        ci = rng.standard_normal(nvar)
         ci[si:ei] = c[si:ei]
         c_agents.append(ci)
 
